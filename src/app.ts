@@ -24,6 +24,7 @@ export interface AppDependencies {
 }
 
 const VERCEL_PREVIEW_REGEX = /^https:\/\/[a-z0-9-]+\.vercel\.app$/i;
+const LOCAL_DEV_ORIGIN_REGEX = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
 
 export function createApp(deps: AppDependencies = {}): Express {
   const app = express();
@@ -43,12 +44,15 @@ export function createApp(deps: AppDependencies = {}): Express {
     })
   );
 
-  // Strict CORS allowlist (never '*' with credentials)
+  // Strict CORS allowlist (never '*' with credentials; flexible localhost ports ONLY in development)
   app.use(
     cors({
       origin(origin, callback) {
         if (!origin) return callback(null, true); // curl, health checks, Swagger same-origin
         if (env.corsAllowedOrigins.includes(origin)) return callback(null, true);
+        if (env.NODE_ENV === 'development' && LOCAL_DEV_ORIGIN_REGEX.test(origin)) {
+          return callback(null, true);
+        }
         if (env.CORS_ALLOW_VERCEL_PREVIEWS && VERCEL_PREVIEW_REGEX.test(origin)) {
           return callback(null, true);
         }

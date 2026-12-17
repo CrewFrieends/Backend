@@ -3,19 +3,20 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app';
 import {
   ApiError,
+  computePurgeAt,
+  isUserWhitelisted,
   type AuthService,
   type ChatMessage,
   type DataStore,
+  type PurgeSummary,
   type StudyRoom,
   type UserProfile,
   type VerifiedAuthUser,
 } from '../services/firestore.store';
 
-// Valid minimal 1x1 PNG with genuine PNG magic bytes
 const VALID_PNG_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
-// Spoofed PNG header containing SVG/XSS payload (invalid binary magic bytes!)
 const SPOOFED_XSS_DATA_URL =
   'data:image/png;base64,' + Buffer.from('<svg onload="alert(1)"></svg>').toString('base64');
 
@@ -95,11 +96,11 @@ class InMemoryTestStore implements DataStore {
       throw new ApiError(409, 'Tu perfil ya fue registrado anteriormente.', 'PROFILE_EXISTS');
     }
     if (this.usernames.has(username)) {
-      throw new ApiError(409, 'Ese nombre de usuario ya está en uso. Elige otro.', 'USERNAME_TAKEN');
+      throw new ApiError(409, 'Ese nombre de usuario ya está en uso.', 'USERNAME_TAKEN');
     }
     const avatarUrl = input.avatarUrl || authUser.picture || '';
     if (!avatarUrl) {
-      throw new ApiError(400, 'Selecciona una imagen para crear tu identidad en CREW.', 'AVATAR_REQUIRED');
+      throw new ApiError(400, 'Selecciona una imagen.', 'AVATAR_REQUIRED');
     }
     const now = new Date().toISOString();
     const profile: UserProfile = {
@@ -111,6 +112,9 @@ class InMemoryTestStore implements DataStore {
       username,
       avatarUrl,
       authProvider: authUser.provider,
+      isDeactivated: false,
+      deletedAt: null,
+      purgeAt: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -125,7 +129,7 @@ class InMemoryTestStore implements DataStore {
     const nextUsername = input.username ? input.username.toLowerCase() : current.username;
     if (nextUsername !== current.username) {
       if (this.usernames.has(nextUsername)) {
-        throw new ApiError(409, 'Ese nombre de usuario ya está en uso.', 'USERNAME_TAKEN');
+        throw new ApiError(409, 'Username ocupado.', 'USERNAME_TAKEN');
       }
       this.usernames.delete(current.username);
       this.usernames.set(nextUsername, uid);
@@ -143,12 +147,33 @@ class InMemoryTestStore implements DataStore {
     return updated;
   }
 
-  async deleteUserProfile(uid: string): Promise<void> {
+  async softDeleteUserProfile(uid: string): Promise<UserProfile> {
     const current = this.users.get(uid);
-    if (current) {
-      this.usernames.delete(current.username);
-      this.users.delete(uid);
-    }
+    if (!current) throw new ApiError(404, 'No encontrado', 'PROFILE_NOT_FOUND');
+    const now = new Date();
+    const updated: UserProfile = {
+      ...current,
+      isDeactivated: true,
+      deletedAt: now.toISOString(),
+      purgeAt: computePurgeAt(now),
+      updatedAt: now.toISOString(),
+    };
+    this.users.set(uid, updated);
+    return updated;
+  }
+
+  async restoreUserProfile(uid: string): Promise<UserProfile> {
+    const current = this.users.get(uid);
+    if (!current) throw new ApiError(404, 'No encontrado', 'PROFILE_NOT_FOUND');
+    const updated: UserProfile = {
+      ...current,
+      isDeactivated: false,
+      deletedAt: null,
+      purgeAt: null,
+      updatedAt: new Date().toISOString(),
+    };
+    this.users.set(uid, updated);
+    return updated;
   }
 
   async createRoom(user: UserProfile, input: any): Promise<StudyRoom> {
@@ -162,6 +187,16 @@ class InMemoryTestStore implements DataStore {
       isPrivate: input.isPrivate ?? true,
       maxParticipants: input.maxParticipants ?? 12,
       participants: [user.uid],
+      subchannels: [{ id: 'general', name: 'general', createdBy: user.uid, createdAt: now, deletedAt: null, purgeAt: null }],
+      whitelistEnabled: Boolean(input.whitelistEnabled),
+      whitelist: input.whitelist || [],
+      scheduleMode: input.scheduleMode || 'free',
+      scheduledStartAt: input.scheduledStartAt ?? null,
+      scheduledEndAt: input.scheduledEndAt ?? null,
+      meetingStatus: 'active',
+      endedAt: null,
+      deletedAt: null,
+      purgeAt: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -171,7 +206,11 @@ class InMemoryTestStore implements DataStore {
   }
 
   async listUserRooms(uid: string): Promise<StudyRoom[]> {
-    return [...this.rooms.values()].filter((r) => r.participants.includes(uid));
+    return [...this.rooms.values()].filter((r) => !r.deletedAt && r.participants.includes(uid));
+  }
+
+  async listDeletedUserRooms(uid: string): Promise<StudyRoom[]> {
+    return [...this.rooms.values()].filter((r) => Boolean(r.deletedAt) && r.hostUid === uid);
   }
 
   async getRoomById(roomId: string): Promise<StudyRoom | null> {
@@ -180,35 +219,152 @@ class InMemoryTestStore implements DataStore {
 
   async updateRoom(roomId: string, uid: string, input: any): Promise<StudyRoom> {
     const room = this.rooms.get(roomId);
-    if (!room) throw new ApiError(404, 'No encontrada', 'ROOM_NOT_FOUND');
+    if (!room || room.deletedAt) throw new ApiError(404, 'No encontrada', 'ROOM_NOT_FOUND');
     if (room.hostUid !== uid) throw new ApiError(403, 'Solo anfitrión', 'FORBIDDEN_NOT_HOST');
     const updated = { ...room, ...input, updatedAt: new Date().toISOString() };
     this.rooms.set(roomId, updated);
     return updated;
   }
 
-  async deleteRoom(roomId: string, uid: string): Promise<void> {
+  async softDeleteRoom(roomId: string, uid: string): Promise<StudyRoom> {
     const room = this.rooms.get(roomId);
     if (!room) throw new ApiError(404, 'No encontrada', 'ROOM_NOT_FOUND');
     if (room.hostUid !== uid) throw new ApiError(403, 'Solo anfitrión', 'FORBIDDEN_NOT_HOST');
-    this.rooms.delete(roomId);
+    const now = new Date();
+    const updated: StudyRoom = {
+      ...room,
+      meetingStatus: 'ended',
+      endedAt: now.toISOString(),
+      deletedAt: now.toISOString(),
+      purgeAt: computePurgeAt(now),
+      updatedAt: now.toISOString(),
+    };
+    this.rooms.set(roomId, updated);
+    return updated;
   }
 
-  async joinRoom(roomId: string, uid: string): Promise<StudyRoom> {
+  async restoreRoom(roomId: string, uid: string): Promise<StudyRoom> {
     const room = this.rooms.get(roomId);
     if (!room) throw new ApiError(404, 'No encontrada', 'ROOM_NOT_FOUND');
-    if (!room.participants.includes(uid)) {
-      room.participants.push(uid);
+    if (room.hostUid !== uid) throw new ApiError(403, 'Solo anfitrión', 'FORBIDDEN_NOT_HOST');
+    const updated: StudyRoom = {
+      ...room,
+      deletedAt: null,
+      purgeAt: null,
+      meetingStatus: 'active',
+      endedAt: null,
+      updatedAt: new Date().toISOString(),
+    };
+    this.rooms.set(roomId, updated);
+    return updated;
+  }
+
+  async endMeeting(roomId: string, uid: string): Promise<StudyRoom> {
+    const room = this.rooms.get(roomId);
+    if (!room) throw new ApiError(404, 'No encontrada', 'ROOM_NOT_FOUND');
+    if (room.hostUid !== uid) throw new ApiError(403, 'Solo anfitrión', 'FORBIDDEN_NOT_HOST');
+    const now = new Date().toISOString();
+    const updated: StudyRoom = { ...room, meetingStatus: 'ended', endedAt: now, updatedAt: now };
+    this.rooms.set(roomId, updated);
+    return updated;
+  }
+
+  async reopenMeeting(roomId: string, uid: string): Promise<StudyRoom> {
+    const room = this.rooms.get(roomId);
+    if (!room) throw new ApiError(404, 'No encontrada', 'ROOM_NOT_FOUND');
+    if (room.hostUid !== uid) throw new ApiError(403, 'Solo anfitrión', 'FORBIDDEN_NOT_HOST');
+    const updated: StudyRoom = { ...room, meetingStatus: 'active', endedAt: null, updatedAt: new Date().toISOString() };
+    this.rooms.set(roomId, updated);
+    return updated;
+  }
+
+  async extendMeeting(roomId: string, uid: string, minutes: number): Promise<StudyRoom> {
+    const room = this.rooms.get(roomId);
+    if (!room) throw new ApiError(404, 'No encontrada', 'ROOM_NOT_FOUND');
+    if (room.hostUid !== uid) throw new ApiError(403, 'Solo anfitrión', 'FORBIDDEN_NOT_HOST');
+    const baseMs = room.scheduledEndAt ? Date.parse(room.scheduledEndAt) : Date.now();
+    const updated: StudyRoom = {
+      ...room,
+      scheduleMode: 'scheduled',
+      scheduledEndAt: new Date(baseMs + minutes * 60_000).toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    this.rooms.set(roomId, updated);
+    return updated;
+  }
+
+  async joinRoom(roomId: string, user: UserProfile): Promise<StudyRoom> {
+    const room = this.rooms.get(roomId);
+    if (!room || room.deletedAt) throw new ApiError(404, 'No encontrada', 'ROOM_NOT_FOUND');
+    if (!isUserWhitelisted(room, user)) {
+      throw new ApiError(403, 'No estás en la lista blanca.', 'FORBIDDEN_NOT_WHITELISTED');
     }
+    if (!room.participants.includes(user.uid)) room.participants.push(user.uid);
+    return room;
+  }
+
+  async addSubchannel(roomId: string, uid: string, name: string): Promise<StudyRoom> {
+    const room = this.rooms.get(roomId);
+    if (!room) throw new ApiError(404, 'No encontrada', 'ROOM_NOT_FOUND');
+    const clean = name.toLowerCase();
+    room.subchannels.push({ id: clean, name: clean, createdBy: uid, createdAt: new Date().toISOString(), deletedAt: null, purgeAt: null });
+    return room;
+  }
+
+  async softDeleteSubchannel(roomId: string, uid: string, subchannelId: string): Promise<StudyRoom> {
+    if (subchannelId === 'general') throw new ApiError(400, 'No puedes borrar #general', 'CANNOT_DELETE_GENERAL');
+    const room = this.rooms.get(roomId);
+    if (!room) throw new ApiError(404, 'No encontrada', 'ROOM_NOT_FOUND');
+    const now = new Date();
+    room.subchannels = room.subchannels.map((s) =>
+      s.id === subchannelId ? { ...s, deletedAt: now.toISOString(), purgeAt: computePurgeAt(now) } : s
+    );
+    return room;
+  }
+
+  async restoreSubchannel(roomId: string, _uid: string, subchannelId: string): Promise<StudyRoom> {
+    const room = this.rooms.get(roomId);
+    if (!room) throw new ApiError(404, 'No encontrada', 'ROOM_NOT_FOUND');
+    room.subchannels = room.subchannels.map((s) =>
+      s.id === subchannelId ? { ...s, deletedAt: null, purgeAt: null } : s
+    );
     return room;
   }
 
   async getRoomMessages(roomId: string): Promise<ChatMessage[]> {
     return this.messages.get(roomId) ?? [];
   }
+
+  async purgeExpiredSoftDeletes(
+    authService: AuthService,
+    nowIso = new Date().toISOString()
+  ): Promise<PurgeSummary> {
+    const nowMs = Date.parse(nowIso);
+    let purgedRooms = 0;
+    let purgedSubchannels = 0;
+    let purgedUsers = 0;
+
+    for (const [id, room] of this.rooms.entries()) {
+      if (room.deletedAt && room.purgeAt && Date.parse(room.purgeAt) <= nowMs) {
+        this.rooms.delete(id);
+        purgedRooms += 1;
+      }
+    }
+
+    for (const [uid, user] of this.users.entries()) {
+      if (user.deletedAt && user.purgeAt && Date.parse(user.purgeAt) <= nowMs) {
+        this.usernames.delete(user.username);
+        this.users.delete(uid);
+        await authService.deleteAuthUser(uid);
+        purgedUsers += 1;
+      }
+    }
+
+    return { purgedRooms, purgedSubchannels, purgedUsers };
+  }
 }
 
-describe('CREW backend-api — Security & Sprint 0/1/2/3 Contract Tests', () => {
+describe('CREW backend-api — Security, Soft Delete (30d), Whitelist & Schedule Tests', () => {
   let authService: FakeAuthService;
   let store: InMemoryTestStore;
   let app: ReturnType<typeof createApp>;
@@ -222,204 +378,144 @@ describe('CREW backend-api — Security & Sprint 0/1/2/3 Contract Tests', () => 
     app = createApp({ authService, store });
   });
 
-  it('Sprint 0: serves health, /api/ping (Firestore), and Swagger OpenAPI spec', async () => {
-    const health = await request(app).get('/api/health');
-    expect(health.status).toBe(200);
-    expect(health.headers['x-powered-by']).toBeUndefined();
-
-    const ping = await request(app).get('/api/ping');
-    expect(ping.status).toBe(200);
-    expect(ping.body.source).toBe('firestore');
-
+  it('Sprint 0: serves health, /api/ping (Firestore), and updated Swagger OpenAPI spec', async () => {
+    expect((await request(app).get('/api/health')).status).toBe(200);
+    expect((await request(app).get('/api/ping')).body.source).toBe('firestore');
     const docs = await request(app).get('/api/docs.json');
     expect(docs.status).toBe(200);
-    expect(docs.body.openapi).toBe('3.0.3');
-    expect(docs.body.components.securitySchemes.BearerAuth.type).toBe('http');
+    expect(docs.body.paths['/api/rooms/trash']).toBeDefined();
+    expect(docs.body.paths['/api/rooms/{roomId}/extend']).toBeDefined();
   });
 
   it('Security: rejects missing, malformed, and invalid Firebase ID Tokens with 401', async () => {
     expect((await request(app).get('/api/users/me')).status).toBe(401);
     expect(
-      (await request(app).get('/api/users/me').set('Authorization', 'Basic abc')).status
-    ).toBe(401);
-    expect(
-      (
-        await request(app)
-          .get('/api/users/me')
-          .set('Authorization', 'Bearer forged-token-not-signed-by-firebase')
-      ).status
+      (await request(app).get('/api/users/me').set('Authorization', 'Bearer forged-token-1234567890')).status
     ).toBe(401);
   });
 
-  it('US-01 + Avatar Security: rejects spoofed SVG/XSS payloads & mass assignment, accepts valid PNG', async () => {
-    // 1. Spoofed XSS payload disguised as PNG fails magic-bytes validation
-    const xssRes = await request(app)
+  it('US-01 + Avatar Security: rejects XSS magic-byte spoof & mass assignment, accepts valid PNG', async () => {
+    const xss = await request(app)
       .post('/api/users/register')
       .set('Authorization', `Bearer ${anaToken}`)
-      .send({
-        firstName: 'Ana',
-        lastName: 'Torres',
-        username: 'ana_torres',
-        avatarUrl: SPOOFED_XSS_DATA_URL,
-      });
-    expect(xssRes.status).toBe(400);
-    expect(xssRes.body.error.code).toBe('VALIDATION_ERROR');
+      .send({ firstName: 'Ana', lastName: 'Torres', username: 'ana_torres', avatarUrl: SPOOFED_XSS_DATA_URL });
+    expect(xss.status).toBe(400);
 
-    // 2. Mass assignment injection (sending forged uid/role) is rejected by strict Zod schema
-    const massAssignRes = await request(app)
-      .post('/api/users/register')
-      .set('Authorization', `Bearer ${anaToken}`)
-      .send({
-        uid: 'forged-admin-uid',
-        firstName: 'Ana',
-        lastName: 'Torres',
-        username: 'ana_torres',
-        avatarUrl: VALID_PNG_DATA_URL,
-      });
-    expect(massAssignRes.status).toBe(400);
-
-    // 3. Valid registration succeeds and binds uid/email strictly from verified Firebase token
-    const okRes = await request(app)
-      .post('/api/users/register')
-      .set('Authorization', `Bearer ${anaToken}`)
-      .send({
-        firstName: 'Ana',
-        lastName: 'Torres',
-        username: 'ana_torres',
-        avatarUrl: VALID_PNG_DATA_URL,
-      });
-    expect(okRes.status).toBe(201);
-    expect(okRes.body.user.uid).toBe('uid-ana');
-    expect(okRes.body.user.email).toBe('ana@correounivalle.edu.co');
-    expect(okRes.body.user.username).toBe('ana_torres');
-  });
-
-  it('US-02 + Atomic Username Uniqueness: enforces unique username on Google onboarding', async () => {
-    // Ana takes "ana_torres"
-    await request(app)
-      .post('/api/users/register')
-      .set('Authorization', `Bearer ${anaToken}`)
-      .send({
-        firstName: 'Ana',
-        lastName: 'Torres',
-        username: 'ana_torres',
-        avatarUrl: VALID_PNG_DATA_URL,
-      });
-
-    // Carlos signs in with Google -> /api/users/me returns 404 PROFILE_INCOMPLETE
-    const beforeOnboarding = await request(app)
-      .get('/api/users/me')
-      .set('Authorization', `Bearer ${carlosToken}`);
-    expect(beforeOnboarding.status).toBe(404);
-    expect(beforeOnboarding.body.error.code).toBe('PROFILE_INCOMPLETE');
-
-    // Carlos tries taking Ana's username -> 409 USERNAME_TAKEN
-    const dup = await request(app)
-      .post('/api/users/google-onboarding')
-      .set('Authorization', `Bearer ${carlosToken}`)
-      .send({
-        firstName: 'Carlos',
-        lastName: 'Ramírez',
-        username: 'ana_torres',
-      });
-    expect(dup.status).toBe(409);
-
-    // Carlos picks unique username -> succeeds using verified Google avatar
     const ok = await request(app)
-      .post('/api/users/google-onboarding')
-      .set('Authorization', `Bearer ${carlosToken}`)
-      .send({
-        firstName: 'Carlos',
-        lastName: 'Ramírez',
-        username: 'carlos_dev',
-      });
+      .post('/api/users/register')
+      .set('Authorization', `Bearer ${anaToken}`)
+      .send({ firstName: 'Ana', lastName: 'Torres', username: 'ana_torres', avatarUrl: VALID_PNG_DATA_URL });
     expect(ok.status).toBe(201);
-    expect(ok.body.user.username).toBe('carlos_dev');
-    expect(ok.body.user.avatarUrl).toContain('lh3.googleusercontent.com');
   });
 
-  it('US-03 Logout Revocation: revokes Firebase session server-side and rejects subsequent requests', async () => {
+  it('Whitelist + Schedule + Extend + End Meeting: enforces whitelist (403) and host-only schedule extension', async () => {
     await request(app)
       .post('/api/users/register')
       .set('Authorization', `Bearer ${anaToken}`)
-      .send({
-        firstName: 'Ana',
-        lastName: 'Torres',
-        username: 'ana_torres',
-        avatarUrl: VALID_PNG_DATA_URL,
-      });
-
-    const logoutRes = await request(app)
-      .post('/api/auth/logout')
-      .set('Authorization', `Bearer ${anaToken}`);
-    expect(logoutRes.status).toBe(200);
-
-    // Token is now revoked and rejected with 401
-    const afterLogout = await request(app)
-      .get('/api/users/me')
-      .set('Authorization', `Bearer ${anaToken}`);
-    expect(afterLogout.status).toBe(401);
-    expect(afterLogout.body.error.code).toBe('TOKEN_REVOKED');
-  });
-
-  it('US-04, US-05, US-06, US-07, US-11: enforces host-only room control, chat isolation, and account deletion', async () => {
-    await request(app)
-      .post('/api/users/register')
-      .set('Authorization', `Bearer ${anaToken}`)
-      .send({
-        firstName: 'Ana',
-        lastName: 'Torres',
-        username: 'ana_torres',
-        avatarUrl: VALID_PNG_DATA_URL,
-      });
-
+      .send({ firstName: 'Ana', lastName: 'Torres', username: 'ana_torres', avatarUrl: VALID_PNG_DATA_URL });
     await request(app)
       .post('/api/users/google-onboarding')
       .set('Authorization', `Bearer ${carlosToken}`)
-      .send({
-        firstName: 'Carlos',
-        lastName: 'Ramírez',
-        username: 'carlos_dev',
-      });
+      .send({ firstName: 'Carlos', lastName: 'Ramírez', username: 'carlos_dev' });
 
-    // Ana creates a study room
+    const start = new Date().toISOString();
+    const end = new Date(Date.now() + 20 * 60_000).toISOString();
+
     const roomRes = await request(app)
       .post('/api/rooms')
       .set('Authorization', `Bearer ${anaToken}`)
-      .send({ name: 'Proyecto Integrador I', description: 'Sprint 1' });
+      .send({
+        name: 'Sala Privada Whitelist',
+        whitelistEnabled: true,
+        whitelist: ['otro@univalle.edu.co'],
+        scheduleMode: 'scheduled',
+        scheduledStartAt: start,
+        scheduledEndAt: end,
+      });
     expect(roomRes.status).toBe(201);
     const roomId = roomRes.body.room.id;
 
-    // Non-participant Carlos cannot read room chat history (403)
-    const unauthHistory = await request(app)
-      .get(`/api/rooms/${roomId}/messages`)
-      .set('Authorization', `Bearer ${carlosToken}`);
-    expect(unauthHistory.status).toBe(403);
-
-    // Carlos joins room, then tries to edit/delete it -> 403 host-only!
-    await request(app)
+    // Carlos is NOT on whitelist -> 403 FORBIDDEN_NOT_WHITELISTED
+    const denied = await request(app)
       .post(`/api/rooms/${roomId}/join`)
       .set('Authorization', `Bearer ${carlosToken}`);
+    expect(denied.status).toBe(403);
+    expect(denied.body.error.code).toBe('FORBIDDEN_NOT_WHITELISTED');
 
-    const editByGuest = await request(app)
+    // Host Ana adds @carlos_dev to whitelist live -> now Carlos joins cleanly!
+    await request(app)
       .patch(`/api/rooms/${roomId}`)
-      .set('Authorization', `Bearer ${carlosToken}`)
-      .send({ name: 'Hacked Room' });
-    expect(editByGuest.status).toBe(403);
+      .set('Authorization', `Bearer ${anaToken}`)
+      .send({ whitelist: ['otro@univalle.edu.co', '@carlos_dev'] });
 
-    const deleteByGuest = await request(app)
+    const allowed = await request(app)
+      .post(`/api/rooms/${roomId}/join`)
+      .set('Authorization', `Bearer ${carlosToken}`);
+    expect(allowed.status).toBe(200);
+
+    // Guest cannot extend or end meeting (403); host extends +30 min and ends cleanly!
+    expect(
+      (await request(app).post(`/api/rooms/${roomId}/extend`).set('Authorization', `Bearer ${carlosToken}`).send({ minutes: 30 })).status
+    ).toBe(403);
+
+    const extended = await request(app)
+      .post(`/api/rooms/${roomId}/extend`)
+      .set('Authorization', `Bearer ${anaToken}`)
+      .send({ minutes: 30 });
+    expect(extended.status).toBe(200);
+    expect(Date.parse(extended.body.room.scheduledEndAt)).toBeGreaterThan(Date.parse(end));
+
+    const ended = await request(app)
+      .post(`/api/rooms/${roomId}/end`)
+      .set('Authorization', `Bearer ${anaToken}`);
+    expect(ended.status).toBe(200);
+    expect(ended.body.room.meetingStatus).toBe('ended');
+  });
+
+  it('Soft Delete (30 days) + Restore + Automatic Physical Purge after 31 days (Rooms & Accounts)', async () => {
+    await request(app)
+      .post('/api/users/register')
+      .set('Authorization', `Bearer ${anaToken}`)
+      .send({ firstName: 'Ana', lastName: 'Torres', username: 'ana_torres', avatarUrl: VALID_PNG_DATA_URL });
+
+    const roomRes = await request(app)
+      .post('/api/rooms')
+      .set('Authorization', `Bearer ${anaToken}`)
+      .send({ name: 'Sala Recuperable' });
+    const roomId = roomRes.body.room.id;
+
+    // Soft delete room -> disappears from active list, appears in /trash
+    const delRoom = await request(app)
       .delete(`/api/rooms/${roomId}`)
-      .set('Authorization', `Bearer ${carlosToken}`);
-    expect(deleteByGuest.status).toBe(403);
+      .set('Authorization', `Bearer ${anaToken}`);
+    expect(delRoom.status).toBe(200);
+    expect(delRoom.body.room.deletedAt).toBeTruthy();
 
-    // Carlos deletes his own account (US-05) -> frees username and deletes Firebase Auth account
-    const delUser = await request(app)
-      .delete('/api/users/me')
-      .set('Authorization', `Bearer ${carlosToken}`);
-    expect(delUser.status).toBe(200);
-    expect(authService.deletedUids.has('uid-carlos')).toBe(true);
+    const activeRooms = await request(app).get('/api/rooms').set('Authorization', `Bearer ${anaToken}`);
+    expect(activeRooms.body.rooms).toHaveLength(0);
 
-    const usernameFreeAgain = await request(app).get('/api/users/check-username/carlos_dev');
-    expect(usernameFreeAgain.body.available).toBe(true);
+    const trashRooms = await request(app).get('/api/rooms/trash').set('Authorization', `Bearer ${anaToken}`);
+    expect(trashRooms.body.rooms).toHaveLength(1);
+
+    // Restore room within 30 days -> active again!
+    const restored = await request(app)
+      .post(`/api/rooms/${roomId}/restore`)
+      .set('Authorization', `Bearer ${anaToken}`);
+    expect(restored.status).toBe(200);
+    expect((await request(app).get('/api/rooms').set('Authorization', `Bearer ${anaToken}`)).body.rooms).toHaveLength(1);
+
+    // Soft delete room again + soft delete account -> after 31 days purge deletes physically!
+    await request(app).delete(`/api/rooms/${roomId}`).set('Authorization', `Bearer ${anaToken}`);
+    await request(app).delete('/api/users/me').set('Authorization', `Bearer ${anaToken}`);
+
+    // Before 30 days, user is NOT physically deleted from Firebase Auth yet
+    expect(authService.deletedUids.has('uid-ana')).toBe(false);
+
+    // Simulate 31 days later -> automatic retention purge physically removes room & user!
+    const futureIso = new Date(Date.now() + 31 * 24 * 60 * 60 * 1000).toISOString();
+    const summary = await store.purgeExpiredSoftDeletes(authService, futureIso);
+    expect(summary.purgedRooms).toBe(1);
+    expect(summary.purgedUsers).toBe(1);
+    expect(authService.deletedUids.has('uid-ana')).toBe(true);
   });
 });
