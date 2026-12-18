@@ -78,7 +78,7 @@ export function createApp(deps: AppDependencies = {}): Express {
   app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec, { explorer: true }));
 
   // Routes
-  app.use('/api', createSystemRouter(store));
+  app.use('/api', createSystemRouter(store, requireAuth));
   app.use('/api/auth', createAuthRouter(authService, requireAuth));
   app.use('/api/users', createUserRouter(store, authService, requireAuth));
   app.use('/api/rooms', createRoomRouter(store, requireAuth));

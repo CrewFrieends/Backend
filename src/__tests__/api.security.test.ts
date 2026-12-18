@@ -583,4 +583,78 @@ describe('CREW backend-api — Security, Soft Delete (30d), Whitelist & Schedule
     expect(ok.status).toBe(200);
     expect(ok.body.user.email).toBe('ana.nueva@correounivalle.edu.co');
   });
+
+  it('Swagger & Sprint 4: aligns all Sprints 0-4 in OpenAPI and secures WebRTC/RTC session endpoints', async () => {
+    const docs = await request(app).get('/api/docs.json');
+    expect(docs.status).toBe(200);
+    const tagNames = (docs.body.tags as Array<{ name: string }>).map((t) => t.name);
+    expect(tagNames).toEqual([
+      'Sprint 0 — Base Técnica End-to-End (TS-00)',
+      'Sprint 1 — Identidad y Autenticación (T1)',
+      'Sprint 2 — Perfil Avanzado y Gestión Base de Salas (T1 y T2)',
+      'Sprint 3 — Salas Colaborativas y Mensajería (T2)',
+      'Sprint 4 — Infraestructura WebRTC, Video y Control de Medios (T3)',
+    ]);
+
+    // Verify exact Sprint placement for key US endpoints
+    expect(docs.body.paths['/api/users/register'].post.tags).toContain(
+      'Sprint 1 — Identidad y Autenticación (T1)'
+    );
+    expect(docs.body.paths['/api/users/me'].patch.tags).toContain(
+      'Sprint 2 — Perfil Avanzado y Gestión Base de Salas (T1 y T2)'
+    );
+    expect(docs.body.paths['/api/rooms'].post.tags).toContain(
+      'Sprint 2 — Perfil Avanzado y Gestión Base de Salas (T1 y T2)'
+    );
+    expect(docs.body.paths['/api/rooms/{roomId}'].patch.tags).toContain(
+      'Sprint 3 — Salas Colaborativas y Mensajería (T2)'
+    );
+    expect(docs.body.paths['/api/rooms/{roomId}/messages'].get.tags).toContain(
+      'Sprint 3 — Salas Colaborativas y Mensajería (T2)'
+    );
+    expect(docs.body.paths['/api/webrtc/config'].get.tags).toContain(
+      'Sprint 4 — Infraestructura WebRTC, Video y Control de Medios (T3)'
+    );
+    expect(docs.body.paths['/api/rooms/{roomId}/rtc-session'].get.tags).toContain(
+      'Sprint 4 — Infraestructura WebRTC, Video y Control de Medios (T3)'
+    );
+
+    // Sprint 4 endpoints reject unauthenticated requests (401)
+    expect((await request(app).get('/api/webrtc/config')).status).toBe(401);
+
+    // Register Ana & Carlos, Ana creates a room
+    await request(app)
+      .post('/api/users/register')
+      .set('Authorization', `Bearer ${anaToken}`)
+      .send({ firstName: 'Ana', lastName: 'Torres', username: 'ana_torres', avatarUrl: VALID_PNG_DATA_URL });
+    await request(app)
+      .post('/api/users/google-onboarding')
+      .set('Authorization', `Bearer ${carlosToken}`)
+      .send({ firstName: 'Carlos', lastName: 'Ramírez', username: 'carlos_dev' });
+    const roomRes = await request(app)
+      .post('/api/rooms')
+      .set('Authorization', `Bearer ${anaToken}`)
+      .send({ name: 'Sala WebRTC Sprint 4' });
+    const roomId = roomRes.body.room.id;
+
+    // Authenticated GET /api/webrtc/config returns STUN + event contract
+    const rtcCfg = await request(app)
+      .get('/api/webrtc/config')
+      .set('Authorization', `Bearer ${anaToken}`);
+    expect(rtcCfg.status).toBe(200);
+    expect(rtcCfg.body.stories).toEqual(['TS-03', 'US-09', 'US-12', 'US-13']);
+
+    // Non-member Carlos gets 403 on rtc-session; member Ana gets 200
+    const forbiddenRtc = await request(app)
+      .get(`/api/rooms/${roomId}/rtc-session`)
+      .set('Authorization', `Bearer ${carlosToken}`);
+    expect(forbiddenRtc.status).toBe(403);
+
+    const okRtc = await request(app)
+      .get(`/api/rooms/${roomId}/rtc-session`)
+      .set('Authorization', `Bearer ${anaToken}`);
+    expect(okRtc.status).toBe(200);
+    expect(okRtc.body.roomId).toBe(roomId);
+    expect(okRtc.body.mediaControls.webrtcSignalEvent).toBe('webrtc:signal');
+  });
 });

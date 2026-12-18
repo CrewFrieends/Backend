@@ -13,6 +13,7 @@ import {
   SOFT_DELETE_RETENTION_DAYS,
   type DataStore,
 } from '../services/firestore.store';
+import { DEFAULT_WEBRTC_STUN_SERVERS } from './system.routes';
 
 export function createRoomRouter(
   store: DataStore,
@@ -284,6 +285,46 @@ export function createRoomRouter(
             : undefined;
         const messages = await store.getRoomMessages(roomId, limit, subchannel);
         res.status(200).json({ messages });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Sprint 4 (TS-03 / US-09 / US-12 / US-13): Authorized room RTC session metadata (participants only)
+  router.get(
+    '/:roomId/rtc-session',
+    requireAuth,
+    validateParams(roomIdParamSchema),
+    async (req, res, next) => {
+      try {
+        const roomId = String(req.params.roomId);
+        const room = await store.getRoomById(roomId);
+        if (!room || room.deletedAt) {
+          throw new ApiError(404, 'La sala solicitada no existe.', 'ROOM_NOT_FOUND');
+        }
+        if (!room.participants.includes(req.authUser!.uid)) {
+          throw new ApiError(
+            403,
+            'Debes pertenecer a la sala para iniciar la sesión WebRTC de audio y video.',
+            'FORBIDDEN_NOT_PARTICIPANT'
+          );
+        }
+        res.status(200).json({
+          roomId: room.id,
+          roomName: room.name,
+          hostUid: room.hostUid,
+          meetingStatus: room.meetingStatus,
+          maxParticipants: room.maxParticipants,
+          memberCount: room.participants.length,
+          iceServers: DEFAULT_WEBRTC_STUN_SERVERS,
+          mediaControls: {
+            micToggleEvent: 'media:toggle',
+            camToggleEvent: 'media:toggle',
+            stateSyncEvent: 'media:state-updated',
+            webrtcSignalEvent: 'webrtc:signal',
+          },
+        });
       } catch (err) {
         next(err);
       }
