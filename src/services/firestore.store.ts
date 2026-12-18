@@ -118,6 +118,7 @@ export interface PurgeSummary {
 
 export interface AuthService {
   verifyIdToken(idToken: string): Promise<VerifiedAuthUser>;
+  updateAuthEmail(uid: string, nextEmail: string): Promise<void>;
   revokeUserSessions(uid: string): Promise<void>;
   deleteAuthUser(uid: string): Promise<void>;
 }
@@ -130,7 +131,11 @@ export interface DataStore {
     authUser: VerifiedAuthUser,
     input: RegisterProfileInput | GoogleOnboardingInput
   ): Promise<UserProfile>;
-  updateUserProfile(uid: string, input: UpdateProfileInput): Promise<UserProfile>;
+  updateUserProfile(
+    uid: string,
+    input: UpdateProfileInput,
+    authService?: AuthService
+  ): Promise<UserProfile>;
   softDeleteUserProfile(uid: string): Promise<UserProfile>;
   restoreUserProfile(uid: string): Promise<UserProfile>;
   createRoom(user: UserProfile, input: CreateRoomInput): Promise<StudyRoom>;
@@ -254,6 +259,36 @@ export class FirebaseAuthService implements AuthService {
         throw new ApiError(401, 'Tu sesión expiró. Inicia sesión nuevamente.', 'TOKEN_EXPIRED');
       }
       throw new ApiError(401, 'Token de autenticación inválido o corrupto.', 'INVALID_TOKEN');
+    }
+  }
+
+  async updateAuthEmail(uid: string, nextEmail: string): Promise<void> {
+    if (!isFirebaseConfigured()) return;
+    try {
+      await getFirebaseAuth().updateUser(uid, { email: nextEmail });
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/email-already-exists') {
+        throw new ApiError(
+          409,
+          'Ese correo electrónico ya está registrado en otra cuenta.',
+          'EMAIL_TAKEN',
+          { email: ['Ese correo electrónico ya está registrado en otra cuenta.'] }
+        );
+      }
+      if (code === 'auth/invalid-email') {
+        throw new ApiError(
+          400,
+          'Ingresa un correo electrónico con formato válido.',
+          'INVALID_EMAIL',
+          { email: ['Ingresa un correo electrónico con formato válido.'] }
+        );
+      }
+      throw new ApiError(
+        400,
+        'No fue posible actualizar el correo en el proveedor de autenticación.',
+        'EMAIL_UPDATE_FAILED'
+      );
     }
   }
 
@@ -381,63 +416,116 @@ export class FirestoreDataStore implements DataStore {
     return profile;
   }
 
-  async updateUserProfile(uid: string, input: UpdateProfileInput): Promise<UserProfile> {
+  async updateUserProfile(
+    uid: string,
+    input: UpdateProfileInput,
+    authService?: AuthService
+  ): Promise<UserProfile> {
     const userRef = this.db.collection('users').doc(uid);
 
-    return this.db.runTransaction(async (tx) => {
-      const userSnap = await tx.get(userRef);
-      if (!userSnap.exists) {
-        throw new ApiError(404, 'Perfil de usuario no encontrado.', 'PROFILE_NOT_FOUND');
-      }
+    // Pre-check email uniqueness across Firestore & update Firebase Auth when email changes (US-04)
+    const existingSnap = await userRef.get();
+    if (!existingSnap.exists) {
+      throw new ApiError(404, 'Perfil de usuario no encontrado.', 'PROFILE_NOT_FOUND');
+    }
+    const existing = existingSnap.data() as UserProfile;
+    if (existing.deletedAt) {
+      throw new ApiError(
+        403,
+        'Tu cuenta está desactivada. Restáurala antes de editar tu perfil.',
+        'ACCOUNT_DEACTIVATED'
+      );
+    }
 
-      const current = userSnap.data() as UserProfile;
-      if (current.deletedAt) {
+    const nextEmail = input.email ? input.email.trim().toLowerCase() : existing.email;
+    const emailChanged = nextEmail !== existing.email.toLowerCase();
+
+    if (emailChanged) {
+      const emailClashSnap = await this.db
+        .collection('users')
+        .where('email', '==', nextEmail)
+        .limit(2)
+        .get();
+      const takenByOther = emailClashSnap.docs.some((doc) => doc.id !== uid);
+      if (takenByOther) {
         throw new ApiError(
-          403,
-          'Tu cuenta está desactivada. Restáurala antes de editar tu perfil.',
-          'ACCOUNT_DEACTIVATED'
+          409,
+          'Ese correo electrónico ya está registrado en otra cuenta.',
+          'EMAIL_TAKEN',
+          { email: ['Ese correo electrónico ya está registrado en otra cuenta.'] }
         );
       }
 
-      const nextUsername = input.username ? input.username.trim().toLowerCase() : current.username;
+      if (authService) {
+        await authService.updateAuthEmail(uid, nextEmail);
+      }
+    }
 
-      if (nextUsername !== current.username) {
-        const newUsernameRef = this.db.collection('usernames').doc(nextUsername);
-        const oldUsernameRef = this.db.collection('usernames').doc(current.username);
-        const newUsernameSnap = await tx.get(newUsernameRef);
+    try {
+      const updated = await this.db.runTransaction(async (tx) => {
+        const userSnap = await tx.get(userRef);
+        if (!userSnap.exists) {
+          throw new ApiError(404, 'Perfil de usuario no encontrado.', 'PROFILE_NOT_FOUND');
+        }
 
-        if (newUsernameSnap.exists) {
+        const current = userSnap.data() as UserProfile;
+        if (current.deletedAt) {
           throw new ApiError(
-            409,
-            'Ese nombre de usuario ya está en uso. Elige otro.',
-            'USERNAME_TAKEN',
-            { username: ['Ese nombre de usuario ya está en uso. Elige otro.'] }
+            403,
+            'Tu cuenta está desactivada. Restáurala antes de editar tu perfil.',
+            'ACCOUNT_DEACTIVATED'
           );
         }
 
-        tx.set(newUsernameRef, {
-          uid,
+        const nextUsername = input.username ? input.username.trim().toLowerCase() : current.username;
+
+        if (nextUsername !== current.username) {
+          const newUsernameRef = this.db.collection('usernames').doc(nextUsername);
+          const oldUsernameRef = this.db.collection('usernames').doc(current.username);
+          const newUsernameSnap = await tx.get(newUsernameRef);
+
+          if (newUsernameSnap.exists) {
+            throw new ApiError(
+              409,
+              'Ese nombre de usuario ya está en uso. Elige otro.',
+              'USERNAME_TAKEN',
+              { username: ['Ese nombre de usuario ya está en uso. Elige otro.'] }
+            );
+          }
+
+          tx.set(newUsernameRef, {
+            uid,
+            username: nextUsername,
+            createdAt: new Date().toISOString(),
+          });
+          tx.delete(oldUsernameRef);
+        }
+
+        const firstName = input.firstName ? input.firstName.trim() : current.firstName;
+        const lastName = input.lastName ? input.lastName.trim() : current.lastName;
+        const nextProfile: UserProfile = {
+          ...current,
+          email: nextEmail,
+          firstName,
+          lastName,
+          fullName: `${firstName} ${lastName}`.trim(),
           username: nextUsername,
-          createdAt: new Date().toISOString(),
-        });
-        tx.delete(oldUsernameRef);
-      }
+          avatarUrl: input.avatarUrl ?? current.avatarUrl,
+          updatedAt: new Date().toISOString(),
+        };
 
-      const firstName = input.firstName ? input.firstName.trim() : current.firstName;
-      const lastName = input.lastName ? input.lastName.trim() : current.lastName;
-      const updated: UserProfile = {
-        ...current,
-        firstName,
-        lastName,
-        fullName: `${firstName} ${lastName}`.trim(),
-        username: nextUsername,
-        avatarUrl: input.avatarUrl ?? current.avatarUrl,
-        updatedAt: new Date().toISOString(),
-      };
+        tx.set(userRef, nextProfile);
+        return nextProfile;
+      });
 
-      tx.set(userRef, updated);
       return updated;
-    });
+    } catch (err) {
+      // Roll back Auth email if Firestore transaction failed (e.g. username collision)
+      if (emailChanged && authService) {
+        await authService.updateAuthEmail(uid, existing.email).catch(() => {});
+      }
+      throw err;
+    }
   }
 
   // Soft delete user account: preserves data & username for 30 days so user can restore

@@ -186,6 +186,7 @@ export function buildOpenApiSpec() {
             firstName: { type: 'string', minLength: 2, maxLength: 80 },
             lastName: { type: 'string', minLength: 2, maxLength: 80 },
             username: { type: 'string', pattern: '^[a-z0-9._]{3,30}$' },
+            email: { type: 'string', format: 'email', maxLength: 160 },
             avatarUrl: { type: 'string' },
           },
         },

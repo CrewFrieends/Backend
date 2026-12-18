@@ -57,6 +57,23 @@ class FakeAuthService implements AuthService {
     return user;
   }
 
+  async updateAuthEmail(uid: string, nextEmail: string): Promise<void> {
+    for (const user of this.tokens.values()) {
+      if (user.uid !== uid && user.email.toLowerCase() === nextEmail.toLowerCase()) {
+        throw new ApiError(
+          409,
+          'Ese correo electrónico ya está registrado en otra cuenta.',
+          'EMAIL_TAKEN'
+        );
+      }
+    }
+    for (const user of this.tokens.values()) {
+      if (user.uid === uid) {
+        user.email = nextEmail.toLowerCase();
+      }
+    }
+  }
+
   async revokeUserSessions(uid: string): Promise<void> {
     this.revokedUids.add(uid);
   }
@@ -123,7 +140,11 @@ class InMemoryTestStore implements DataStore {
     return profile;
   }
 
-  async updateUserProfile(uid: string, input: any): Promise<UserProfile> {
+  async updateUserProfile(
+    uid: string,
+    input: any,
+    authService?: AuthService
+  ): Promise<UserProfile> {
     const current = this.users.get(uid);
     if (!current) throw new ApiError(404, 'Perfil no encontrado.', 'PROFILE_NOT_FOUND');
     const nextUsername = input.username ? input.username.toLowerCase() : current.username;
@@ -134,8 +155,24 @@ class InMemoryTestStore implements DataStore {
       this.usernames.delete(current.username);
       this.usernames.set(nextUsername, uid);
     }
+    const nextEmail = input.email ? input.email.trim().toLowerCase() : current.email;
+    if (nextEmail !== current.email.toLowerCase()) {
+      for (const [otherUid, otherProfile] of this.users.entries()) {
+        if (otherUid !== uid && otherProfile.email.toLowerCase() === nextEmail) {
+          throw new ApiError(
+            409,
+            'Ese correo electrónico ya está registrado en otra cuenta.',
+            'EMAIL_TAKEN'
+          );
+        }
+      }
+      if (authService) {
+        await authService.updateAuthEmail(uid, nextEmail);
+      }
+    }
     const updated: UserProfile = {
       ...current,
+      email: nextEmail,
       firstName: input.firstName ?? current.firstName,
       lastName: input.lastName ?? current.lastName,
       fullName: `${input.firstName ?? current.firstName} ${input.lastName ?? current.lastName}`,
@@ -517,5 +554,33 @@ describe('CREW backend-api — Security, Soft Delete (30d), Whitelist & Schedule
     expect(summary.purgedRooms).toBe(1);
     expect(summary.purgedUsers).toBe(1);
     expect(authService.deletedUids.has('uid-ana')).toBe(true);
+  });
+
+  it('US-04: allows updating profile email and blocks colliding emails with 409 EMAIL_TAKEN', async () => {
+    await request(app)
+      .post('/api/users/register')
+      .set('Authorization', `Bearer ${anaToken}`)
+      .send({ firstName: 'Ana', lastName: 'Torres', username: 'ana_torres', avatarUrl: VALID_PNG_DATA_URL });
+
+    await request(app)
+      .post('/api/users/google-onboarding')
+      .set('Authorization', `Bearer ${carlosToken}`)
+      .send({ firstName: 'Carlos', lastName: 'Ramírez', username: 'carlos_dev' });
+
+    // Collision with Carlos's existing email -> 409 EMAIL_TAKEN
+    const clash = await request(app)
+      .patch('/api/users/me')
+      .set('Authorization', `Bearer ${anaToken}`)
+      .send({ email: 'carlos@correounivalle.edu.co' });
+    expect(clash.status).toBe(409);
+    expect(clash.body.error.code).toBe('EMAIL_TAKEN');
+
+    // Valid new unique email -> 200 OK
+    const ok = await request(app)
+      .patch('/api/users/me')
+      .set('Authorization', `Bearer ${anaToken}`)
+      .send({ email: 'ana.nueva@correounivalle.edu.co' });
+    expect(ok.status).toBe(200);
+    expect(ok.body.user.email).toBe('ana.nueva@correounivalle.edu.co');
   });
 });

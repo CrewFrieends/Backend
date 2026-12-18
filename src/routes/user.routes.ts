@@ -109,14 +109,14 @@ export function createUserRouter(
     }
   });
 
-  // US-04: Update authenticated user's profile
+  // US-04: Update authenticated user's profile (including unique username & email)
   router.patch(
     '/me',
     requireAuth,
     validateBody(updateProfileSchema),
     async (req, res, next) => {
       try {
-        const updated = await store.updateUserProfile(req.authUser!.uid, req.body);
+        const updated = await store.updateUserProfile(req.authUser!.uid, req.body, authService);
         res.status(200).json({ user: updated });
       } catch (err) {
         next(err);

@@ -82,12 +82,19 @@ export const googleOnboardingSchema = z
   })
   .strict();
 
-// US-04: Edit user profile (partial update; never allows overriding uid/email/createdAt)
+// US-04: Edit user profile (partial update; never allows overriding uid/createdAt/isDeactivated)
 export const updateProfileSchema = z
   .object({
     firstName: nameField('nombres').optional(),
     lastName: nameField('apellidos').optional(),
     username: usernameSchema.optional(),
+    email: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .email('Ingresa un correo electrónico con formato válido.')
+      .max(160, 'El correo electrónico es demasiado largo.')
+      .optional(),
     avatarUrl: avatarSchema.optional(),
   })
   .strict()
